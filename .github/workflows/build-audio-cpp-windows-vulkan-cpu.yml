@@ -35,10 +35,20 @@ jobs:
 
     steps:
       - name: Install Vulkan SDK
-        uses: humbletim/setup-vulkan-sdk@v1.2.0
-        with:
-          vulkan-version: ${{ github.event.inputs.vulkan_version || '1.4.357.0' }}
-          vulkan-components: 'Vulkan-Headers, Vulkan-Loader, glslc'
+        shell: pwsh
+        run: |
+          $vulkanVersion = "${{ github.event.inputs.vulkan_version || '1.4.357.0' }}"
+          $sdkRoot = "C:\VulkanSDK\$vulkanVersion"
+          $installer = "$env:RUNNER_TEMP\vulkansdk-windows-X64-$vulkanVersion.exe"
+          $url = "https://sdk.lunarg.com/sdk/download/$vulkanVersion/windows/vulkansdk-windows-X64-$vulkanVersion.exe"
+          Write-Host "Downloading Vulkan SDK $vulkanVersion from $url"
+          curl.exe -fsSL -o $installer $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdkRoot, "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdkRoot\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$sdkRoot\Bin\glslc.exe" --version
 
       - name: Clone Latest audio.cpp Repository
         id: clone
