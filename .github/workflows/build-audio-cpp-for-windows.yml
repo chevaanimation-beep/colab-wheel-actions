@@ -1,0 +1,140 @@
+name: Build audio.cpp for Windows (CUDA GTX 970 / T400 / RTX A4000)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'audio.cpp branch or tag to build (leave empty for latest default branch)'
+        required: false
+        default: ''
+      cuda_architectures:
+        description: 'CUDA architectures (52=GTX 970, 75=T400, 86=RTX A4000)'
+        required: false
+        default: '52;75;86'
+      cuda_version:
+        description: 'CUDA Toolkit version (12.4.1 supports sm_52 Maxwell through sm_89)'
+        required: false
+        default: '12.4.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-cuda:
+    name: Build audio.cpp Windows x64 (CUDA ${{ github.event.inputs.cuda_version || '12.4.1' }})
+    runs-on: windows-2022
+
+    steps:
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ github.event.inputs.cuda_version || '12.4.1' }}
+          method: 'local'
+
+      - name: Clone Latest audio.cpp Repository
+        shell: pwsh
+        run: |
+          $ref = "${{ github.event.inputs.ref }}"
+          if (-not [string]::IsNullOrWhiteSpace($ref)) {
+            git clone --depth 1 --recursive --branch $ref https://github.com/0xShug0/audio.cpp.git audio.cpp
+          } else {
+            git clone --depth 1 --recursive https://github.com/0xShug0/audio.cpp.git audio.cpp
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location audio.cpp
+          $sha = git rev-parse --short HEAD
+          Pop-Location
+          "AUDIOCPP_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Cloned audio.cpp at commit: $sha"
+
+      - name: Configure and Build audio.cpp (CUDA)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
+          cd audio.cpp
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DENGINE_ENABLE_CUDA=ON -DENGINE_ENABLE_OPENMP=OFF -DGGML_OPENMP=OFF ^
+            -DENGINE_ENABLE_CUDA_GRAPHS=ON -DENGINE_ENABLE_VULKAN=OFF -DENGINE_ENABLE_METAL=OFF ^
+            -DENGINE_ENABLE_LLAMAFILE=ON -DENGINE_ENABLE_NATIVE_CPU=OFF -DENGINE_BUILD_TESTS=OFF ^
+            -DENGINE_ENABLE_CPU_ALL_VARIANTS=ON ^
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ github.event.inputs.cuda_architectures || '52;75;86' }}" ^
+            -DAUDIOCPP_VERSION=%AUDIOCPP_SHA% ^
+            -DAUDIOCPP_DEPLOYMENT_BUILD=ON -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON ^
+            -DCUDAToolkit_ROOT="%CUDA_PATH%"
+          if errorlevel 1 exit /b 1
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target audiocpp_cli audiocpp_server audiocpp_gguf
+          if errorlevel 1 exit /b 1
+
+      - name: Bundle CUDA & VC Runtime DLLs and Package Zip
+        shell: pwsh
+        run: |
+          $binDir = "audio.cpp\build\bin"
+          $distDir = "win_dist"
+          New-Item -ItemType Directory -Force -Path $distDir, "$distDir\models" | Out-Null
+
+          # Copy built executables and backend DLLs (ggml-cuda.dll, ggml-cpu-*.dll, etc.)
+          Copy-Item "$binDir\*" -Destination $distDir -Recurse -Force
+
+          # Bundle CUDA runtime DLLs (so only NVIDIA driver is required on target Windows PC)
+          $cudaDlls = "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cufft64_*.dll"
+          robocopy "$env:CUDA_PATH\bin" $distDir $cudaDlls | Out-Null
+          robocopy "$env:CUDA_PATH\lib" $distDir $cudaDlls | Out-Null
+          robocopy "$env:CUDA_PATH\bin\x64" $distDir $cudaDlls | Out-Null
+          if (-not (Get-ChildItem -Path $distDir -Filter 'cudart64_*.dll' -ErrorAction SilentlyContinue)) {
+            Write-Error "CUDA runtime DLLs were not found under $env:CUDA_PATH"
+            exit 1
+          }
+
+          # Bundle MSVC runtime DLLs (vcruntime140*.dll, msvcp140*.dll)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            Select-Object -First 1
+          $crtDir = Join-Path $redist.FullName 'x64\Microsoft.VC143.CRT'
+          if (Test-Path $crtDir) {
+            Get-ChildItem "$crtDir\*.dll" | Where-Object {
+              $_.Name -match '^(vcruntime140|msvcp140)'
+            } | Copy-Item -Destination $distDir -Force
+          }
+
+          # Copy supporting files
+          Copy-Item "audio.cpp\LICENSE" -Destination "$distDir\LICENSE" -ErrorAction SilentlyContinue
+          Copy-Item -Recurse "audio.cpp\tools" -Destination "$distDir\tools" -ErrorAction SilentlyContinue
+          Copy-Item -Recurse "audio.cpp\model_specs" -Destination "$distDir\model_specs" -ErrorAction SilentlyContinue
+
+          # Generate SHA256SUMS for executables
+          Push-Location $distDir
+          Get-FileHash audiocpp_cli.exe, audiocpp_server.exe, audiocpp_gguf.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Out-File -FilePath "SHA256SUMS" -Encoding ascii
+          Pop-Location
+
+          $zipName = "audio-cpp-windows-x64-cuda.zip"
+          7z a -tzip $zipName ".\$distDir\*"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item $zipName | Select-Object Name, Length
+
+      - name: Upload Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-cpp-windows-x64-cuda
+          path: audio-cpp-windows-x64-cuda.zip
+          if-no-files-found: error
+
+      - name: Create or Update Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: audio-cpp-windows-latest
+          name: "audio.cpp Windows x64 CUDA Build (${{ env.AUDIOCPP_SHA }})"
+          make_latest: false
+          files: audio-cpp-windows-x64-cuda.zip
+          body: |
+            Automated Windows x64 CUDA build of [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) (`${{ env.AUDIOCPP_SHA }}`).
+
+            - **CUDA Toolkit**: `${{ github.event.inputs.cuda_version || '12.4.1' }}`
+            - **CUDA Architectures**: `${{ github.event.inputs.cuda_architectures || '52;75;86' }}` (GTX 970 `sm_52`, T400 `sm_75`, RTX A4000 `sm_86`)
+            - **Included Binaries**: `audiocpp_cli.exe`, `audiocpp_server.exe`, `audiocpp_gguf.exe`
+            - **Runtime**: Self-contained (bundles CUDA runtime & VC++ runtime DLLs; only NVIDIA GPU driver is required).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
